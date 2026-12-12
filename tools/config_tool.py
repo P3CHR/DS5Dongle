@@ -5,6 +5,7 @@ Read and modify the ds5dongle configuration over USB HID, without reflashing.
 Protocol (see src/cmd.cpp / src/config.h):
   GET feature report 0xF7 -> raw Config_body bytes
   GET feature report 0xF8 -> firmware version string
+  GET feature report 0xF9 -> RSSI, audio flags, runtime counters (src/telemetry.h)
   GET/SET feature report 0xFA -> button remap table (28 bytes)
   GET/SET feature report 0xFB -> shortcut slots (63 bytes)
   SET feature report 0xF6:
@@ -36,6 +37,8 @@ Examples:
   python config_tool.py shortcut 9=Mute*2:Play
   python config_tool.py shortcut 1=off
   python config_tool.py fields
+  python config_tool.py stats           # link role, report rates, dropped packets
+  python config_tool.py stats --watch   # the same, once a second
 """
 import argparse
 import struct
@@ -59,6 +62,7 @@ HID_USAGE_GAMEPAD = 0x05
 REPORT_SET = 0xF6        # SET_REPORT: write/save config
 REPORT_GET_CONFIG = 0xF7  # GET_REPORT: read Config_body
 REPORT_GET_VERSION = 0xF8  # GET_REPORT: firmware version string
+REPORT_STATS = 0xF9       # GET_REPORT: RSSI, audio flags, runtime counters
 REPORT_REMAP = 0xFA       # GET/SET_REPORT: button remap table
 REPORT_SHORTCUT = 0xFB    # GET/SET_REPORT: shortcut slots
 
@@ -266,7 +270,7 @@ FIELDS = [
     ("speaker_gain",       "u8",    lambda v: 0 <= v <= 7,       "[0, 7]"),
     ("inactive_time",      "u8",    lambda v: 0 <= v <= 60,      "[0, 60] minutes (0 disable)"),
     ("disable_pico_led",   "u8",    lambda v: v in (0, 1),       "0/1"),
-    ("polling_rate_mode",  "u8",    lambda v: v in (0, 1, 2),    "0:250Hz 1:500Hz 2:real-time"),
+    ("polling_rate_mode",  "u8",    lambda v: v in (0, 1, 2, 3), "0:250Hz 1:500Hz 2:1000Hz 3:real-time"),
     ("audio_buffer_length","u8",    lambda v: 16 <= v <= 128,    "[16, 128]"),
     ("controller_mode",    "u8",    lambda v: v in (0, 1, 2),    "0:DS5 1:DSE 2:Auto"),
     ("enable_usb_sn",      "u8",    lambda v: v in (0, 1),       "0/1 (USB serial number)"),
@@ -287,6 +291,10 @@ FIELDS = [
     ("touchpad_mouse_scroll_invert","u8", lambda v: v in (0, 1), "0:natural scrolling 1:traditional"),
     ("touchpad_mouse_tap_disable","u8", lambda v: v in (0, 1),   "0:tap to click 1:click only"),
     ("touchpad_mouse_accel","u8",   lambda v: 0 <= v <= 10,      "[0, 10] pointer acceleration, 0 off, 3 default"),
+    ("bt_central",         "u8",    lambda v: v in (0, 1),       "0/1 experimental: take the Bluetooth central role when the controller reconnects (reboot the dongle after changing)"),
+    ("bt_flush_ms",        "u8",    lambda v: v == 0 or 10 <= v <= 100, "0:off, [10, 100] ms experimental: let the radio drop audio it could not deliver in time (reconnect the controller after changing)"),
+    ("speaker_idle_gate",  "u8",    lambda v: v in (0, 1),       "0/1 experimental: send haptics-only reports while the speaker channels are silent"),
+    ("haptics_symmetric",  "u8",    lambda v: v in (0, 1),       "0/1 play rumble and haptics equally on both sides"),
 ]
 FIELD_NAMES = [f[0] for f in FIELDS]
 # Little-endian, no padding -- matches __attribute__((packed)) Config_body.
@@ -297,6 +305,28 @@ if BODY_SIZE > SET_DATA_LEN - 1:
         f"Config_body is {BODY_SIZE} bytes, but the update report only has "
         f"{SET_DATA_LEN - 1} bytes available."
     )
+
+
+# Mirrors struct Telemetry (src/telemetry.h), which follows the RSSI and
+# audio-flag bytes of report 0xF9.
+TELEMETRY_FMT = "<BB6H5I"
+TELEMETRY_FIELDS = ("version", "link", "sniff_interval", "loop_max_us", "feature_wait_max_ms",
+                    "bt_in_hz", "usb_in_hz", "audio_tx_hz", "tx_state_drops", "tx_audio_drops",
+                    "haptic_drops", "speaker_drops", "uptime_s")
+LINK_BITS = ("connected", "central", "sniff", "speaker_idle")
+
+
+def parse_stats(raw):
+    """Decode the body of report 0xF9 (without the report id)."""
+    stats = {"rssi": struct.unpack_from("<b", raw)[0],
+             "mic_streaming": bool(raw[1] & 0x01),
+             "speaker_streaming": bool(raw[1] & 0x02)}
+    # Firmware without telemetry leaves everything after those two bytes zero.
+    if len(raw) >= 2 + struct.calcsize(TELEMETRY_FMT) and raw[2] != 0:
+        stats.update(zip(TELEMETRY_FIELDS, struct.unpack_from(TELEMETRY_FMT, raw, 2)))
+        for bit, name in enumerate(LINK_BITS):
+            stats[name] = bool(stats["link"] >> bit & 1)
+    return stats
 
 
 def unpack_config(body):
@@ -518,6 +548,42 @@ def cmd_get(_args):
     print_remaps(remap)
     print("Shortcut slots:")
     print_shortcuts(shortcuts)
+
+
+def cmd_stats(args):
+    dev = open_device()
+    try:
+        while True:
+            try:
+                data = dev.get_feature_report(REPORT_STATS, FEATURE_REPORT_LEN)
+            except OSError as exc:
+                sys.exit(f"Failed reading stats (report 0x{REPORT_STATS:02X}): {exc}")
+            raw = bytes(data[1:]) if data and data[0] == REPORT_STATS else bytes(data or b"")
+            if len(raw) < 2:
+                sys.exit("Short stats read. Is the firmware current?")
+            s = parse_stats(raw)
+            if "version" not in s:
+                print(f"RSSI {s['rssi']} dBm (this firmware has no runtime counters)")
+            elif not s["connected"]:
+                print(f"no controller connected, up {s['uptime_s']} s")
+            else:
+                mode = f"sniff every {s['sniff_interval'] * 0.625:.1f} ms" if s["sniff"] else "active"
+                print(f"RSSI {s['rssi']} dBm, dongle is {'central' if s['central'] else 'peripheral'}, link {mode}\n"
+                      f"  input: {s['bt_in_hz']} Hz from controller, {s['usb_in_hz']} Hz to host\n"
+                      f"  audio: {s['audio_tx_hz']} reports/s to controller"
+                      f"{' (speaker idle)' if s['speaker_idle'] else ''}\n"
+                      f"  since last read: main loop max {s['loop_max_us'] / 1000:.1f} ms, "
+                      f"feature wait max {s['feature_wait_max_ms']} ms\n"
+                      f"  dropped since boot: state {s['tx_state_drops']}, audio {s['tx_audio_drops']}, "
+                      f"haptic frames {s['haptic_drops']}, speaker frames {s['speaker_drops']}\n"
+                      f"  up {s['uptime_s']} s")
+            if not args.watch:
+                break
+            time.sleep(1)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        dev.close()
 
 
 def cmd_set(args):
@@ -872,6 +938,10 @@ def main():
 
     sub.add_parser("get", help="read and print the current config").set_defaults(func=cmd_get)
     sub.add_parser("fields", help="list configurable fields and ranges").set_defaults(func=cmd_fields)
+
+    p_stats = sub.add_parser("stats", help="print link role, report rates and dropped-packet counters")
+    p_stats.add_argument("--watch", action="store_true", help="repeat once a second until Ctrl+C")
+    p_stats.set_defaults(func=cmd_stats)
 
     p_set = sub.add_parser("set", help="set one or more fields (name=value ...)")
     p_set.add_argument("assignments", nargs="+", metavar="name=value")

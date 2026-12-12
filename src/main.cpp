@@ -28,6 +28,7 @@
 #include "config.h"
 #include "cmd.h"
 #include "status_gpio.h"
+#include "telemetry.h"
 #include "pico/time.h"
 #if ENABLE_BATT_LED
 #include "battery_led.h"
@@ -51,6 +52,8 @@ void __not_in_flash_func(interrupt_loop)() {
         button_remap_apply(report);
         if (!tud_hid_report(0x01, &report, sizeof(report))) {
             printf("[USBHID] tud_hid_report error\n");
+        } else {
+            telemetry_usb_in++;
         }
         return;
     }
@@ -74,6 +77,8 @@ void __not_in_flash_func(interrupt_loop)() {
             // If the report failed to queue, restore the dirty flag 
             // so we try again on the next loop iteration.
             report_dirty = true;
+        } else {
+            telemetry_usb_in++;
         }
     }
 }
@@ -151,6 +156,7 @@ void __not_in_flash_func(on_bt_data)(CHANNEL_TYPE channel, uint8_t *data, uint16
         // modes silently breaks wake while the host is suspended.
         wake_on_bt_input(data + 3, len - 3);
         memcpy(&interrupt_in_data, data + 3, sizeof(interrupt_in_data));
+        telemetry_bt_in++;
         if (!usb_keyboard_only && !usb_reconfiguring) {
             button_shortcut_tick(interrupt_in_data);
             touchpad_mouse_tick(interrupt_in_data);
@@ -201,18 +207,10 @@ uint16_t tud_hid_get_report_cb(uint8_t itf, uint8_t report_id, hid_report_type_t
     // pumps the BT stack (not tud_task()) until the 0xA3 reply arrives or the
     // timeout expires, then falls back to the last cached body.
     if (report_id == 0x81 || (report_id >= 0x70 && report_id <= 0x7B)) {
-        std::vector<uint8_t> live = get_feature_data_live(report_id, 250);
-        if (live.empty()) return 0;
-        const uint16_t n = live.size() < reqlen ? (uint16_t) live.size() : reqlen;
-        memcpy(buffer, live.data(), n);
-        return n;
+        return get_feature_data_live(report_id, buffer, reqlen, 250);
     }
 
-    std::vector<uint8_t> feature_data = get_feature_data(report_id, reqlen);
-    if (feature_data.empty()) return 0;
-    const uint16_t n = feature_data.size() < reqlen ? (uint16_t) feature_data.size() : reqlen;
-    memcpy(buffer, feature_data.data(), n);
-    return n;
+    return get_feature_data(report_id, buffer, reqlen);
 }
 
 bool tud_audio_set_itf_cb(uint8_t rhport, tusb_control_request_t const *p_request) {
@@ -269,6 +267,15 @@ static void forward_output_report(uint8_t const *data, uint16_t len) {
     // (#263), so keep it set here too.
     if (state.AllowAudioControl) {
         state.NoiseCancelEnable = 1;
+    }
+    if (config.haptics_symmetric) {
+        // Games written for DualShock rumble drive the heavy motor on the left
+        // and the light one on the right; play the stronger of the two on both.
+        const uint8_t rumble = state.RumbleEmulationLeft > state.RumbleEmulationRight
+                                   ? state.RumbleEmulationLeft
+                                   : state.RumbleEmulationRight;
+        state.RumbleEmulationLeft = rumble;
+        state.RumbleEmulationRight = rumble;
     }
     if (config.lock_volume == 1) {
         state.AllowHeadphoneVolume = 0;
@@ -428,6 +435,7 @@ int main() {
 #if !ENABLE_SERIAL
         watchdog_update();
 #endif
+        telemetry_tick();
         cyw43_arch_poll();
         tud_task();
         wake_task();

@@ -15,5 +15,7 @@ void set_mic_active(bool active);
 bool audio_mic_active();
 void mic_add_queue(uint8_t *data, uint16_t len);
 void update_mic_status();
+// True while speaker_idle_gate leaves the silent speaker stream out of the reports.
+bool audio_speaker_idle();
 
 #endif //DS5_BRIDGE_AUDIO_H

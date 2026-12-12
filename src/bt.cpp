@@ -5,14 +5,12 @@
 #include <cstdio>
 #include <cstring>
 #include "bt.h"
-#include <queue>
-#include <unordered_map>
-#include <vector>
 #include "audio.h"
 #include "btstack_event.h"
 #include "btstack_tlv.h"
 #include "gap.h"
 #include "hci.h"
+#include "btstack_util.h"
 #include "l2cap.h"
 #include "pico/cyw43_arch.h"
 #include "utils.h"
@@ -26,7 +24,9 @@
 #include "wake.h"
 #include "usb.h"
 #include "button_shortcut.h"
-#include "pico/util/queue.h"
+#include "feature_cache.h"
+#include "telemetry.h"
+#include "tx_queue.h"
 #include "pico/time.h"
 #include "pico/platform.h"
 #if ENABLE_BATT_LED
@@ -38,10 +38,6 @@
 
 #define MTU_CONTROL 672
 #define MTU_INTERRUPT 672
-
-using std::unordered_map;
-using std::vector;
-using std::queue;
 
 static void hci_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *packet, uint16_t size);
 
@@ -87,16 +83,15 @@ static uint16_t hid_control_cid;
 static uint16_t hid_interrupt_cid;
 static bt_data_callback_t bt_data_callback = nullptr;
 static int8_t bt_rssi = 0;
-unordered_map<uint8_t, vector<uint8_t> > feature_data;
-// Bumped every time a feature report arrives on the HID control channel.
-// Used as a lightweight "response arrived" signal by get_feature_data_live().
-static volatile uint32_t feature_rx_epoch[256];
-queue_t send_fifo;
-
-struct send_element {
-    uint8_t data[672];
-    size_t len;
-};
+// A feature report is at most 64 bytes plus the Bluetooth CRC, and the
+// DualSense Edge descriptor lists 41 of them, so nothing is ever evicted.
+static FeatureCache<48, 96> feature_cache;
+static TxQueue tx;
+// bt_flush_ms: automatic flush timeout written for this link, 0 while none is.
+static uint8_t flush_ms_applied = 0;
+static btstack_timer_source_t flush_timer;
+static uint16_t hid_interrupt_remote_cid = 0;
+static bool link_sniff = false;
 
 absolute_time_t inactive_time = 0; // 手柄长时间静默
 
@@ -167,9 +162,12 @@ void bt_l2cap_init() {
 }
 
 int bt_init() {
-    queue_init(&send_fifo, sizeof(send_element), 10);
-
     bt_l2cap_init();
+
+    // bt_central: BTstack accepts an incoming connection on its own with this
+    // policy (0 asks for the central role), so it has to agree with the accept
+    // sent from HCI_EVENT_CONNECTION_REQUEST below.
+    hci_set_master_slave_policy(get_config().bt_central ? 0 : 1);
 
     // SSP (Secure Simple Pairing)
     gap_ssp_set_enable(true);
@@ -457,7 +455,8 @@ static void sdp_device_id_packet_handler(uint8_t packet_type, uint16_t channel, 
                 sdp_device_id.product_id_available &&
                 sdp_device_id.vendor_id_source == DEVICE_ID_VENDOR_ID_SOURCE_USB &&
                 sdp_device_id.vendor_id == 0x054c &&
-                sdp_device_id.product_id == 0x0ce6;
+                // DualSense, DualSense Edge
+                (sdp_device_id.product_id == 0x0ce6 || sdp_device_id.product_id == 0x0df2);
             printf("[SDP] Device ID result status=0x%02X vendor=0x%04X product=0x%04X source=0x%04X\n",
                    status, sdp_device_id.vendor_id, sdp_device_id.product_id, sdp_device_id.vendor_id_source);
             candidate_requires_sdp = false;
@@ -656,11 +655,6 @@ static void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type, uint16_
             link_key_t link_key;
             link_key_type_t link_key_type;
             bool link = gap_get_link_key_for_bd_addr(addr, link_key, &link_key_type);
-            printf("[HCI] Link key: ");
-            for (int i = 0; i < sizeof(link_key_t); i++) {
-                printf("%02X", link_key[i]);
-            }
-            printf("\n");
             if (link) {
                 printf("[HCI] Link key request from %s, reply stored key type=%u\n", bd_addr_to_str(addr),
                        (unsigned int) link_key_type);
@@ -744,7 +738,9 @@ static void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type, uint16_
                 // 这里的 stop 触发条件是：刚开机时，pico 处于 inquiry 模式，然后 DS5 通过 PS 键重连
                 // 如果在连接上以后没有停止 inquiry，会导致回报率很低
                 gap_inquiry_stop();
-                hci_send_cmd(&hci_accept_connection_request, addr, 0x01);
+                // Role 1 stays peripheral; role 0 (bt_central) switches roles so the
+                // dongle becomes central, as it already is after a fresh pairing.
+                hci_send_cmd(&hci_accept_connection_request, addr, get_config().bt_central ? 0x00 : 0x01);
             }
             break;
         }
@@ -771,8 +767,12 @@ static void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type, uint16_
             hid_interrupt_cid = 0;
             gpio_on_disconnect();
             wake_on_bt_disconnect();
-            while (queue_try_remove(&send_fifo, NULL)) {
-            }
+            tx.clear();
+            btstack_run_loop_remove_timer(&flush_timer);
+            flush_ms_applied = 0;
+            hid_interrupt_remote_cid = 0;
+            link_sniff = false;
+            telemetry.sniff_interval = 0;
             cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, false);
 #if ENABLE_BATT_LED
             battery_led_on_disconnect();
@@ -784,6 +784,23 @@ static void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type, uint16_
             break;
         }
 
+        case HCI_EVENT_MODE_CHANGE: {
+            if (hci_event_mode_change_get_handle(packet) != acl_handle) break;
+            // Mode 2 is sniff: the radios only meet every `interval` slots,
+            // which adds up to that much delay to every report.
+            link_sniff = hci_event_mode_change_get_mode(packet) == 2;
+            telemetry.sniff_interval = link_sniff ? hci_event_mode_change_get_interval(packet) : 0;
+            printf("[HCI] Mode change: %s interval=%u slots\n", link_sniff ? "sniff" : "active",
+                   hci_event_mode_change_get_interval(packet));
+            break;
+        }
+
+        case HCI_EVENT_ROLE_CHANGE: {
+            printf("[HCI] Role change status=0x%02X, dongle is %s\n", hci_event_role_change_get_status(packet),
+                   hci_event_role_change_get_role(packet) == 0 ? "central" : "peripheral");
+            break;
+        }
+
         case GAP_EVENT_RSSI_MEASUREMENT: {
             const hci_con_handle_t handle = gap_event_rssi_measurement_get_con_handle(packet);
             if (handle == acl_handle) {
@@ -792,6 +809,65 @@ static void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type, uint16_
             break;
         }
     }
+}
+
+// bt_flush_ms: tell the controller to give up on a flushable packet it could
+// not deliver in time. Two commands, one per call because only one HCI command
+// can be in flight; the timer brings the next call.
+static void flush_timeout_apply(btstack_timer_source_t *ts) {
+    static bool flush_event_masked = false;
+    const uint8_t ms = get_config().bt_flush_ms;
+    if (ms == 0 || acl_handle == HCI_CON_HANDLE_INVALID) return;
+    // Without the non-flushable flag every packet would be flushable, state
+    // reports included, and those must never be dropped by the radio.
+    if (!hci_non_flushable_packet_boundary_flag_supported()) {
+        printf("[HCI] bt_flush_ms ignored: no non-flushable packet flag\n");
+        return;
+    }
+    if (!flush_event_masked) {
+        // BTstack answers a Flush Occurred event by disconnecting: it only
+        // expects one from its own link watchdog. So that event (mask bit 16)
+        // is switched off before anything can be flushed.
+        flush_event_masked = hci_send_cmd(&hci_set_event_mask, 0xFFFEFFFFU,
+                                          hci_le_supported() ? 0x3FFFFFFFU : 0x1FFFFFFFU) == ERROR_CODE_SUCCESS;
+    } else if (hci_send_cmd(&hci_write_automatic_flush_timeout, acl_handle, ms * 8 / 5) == ERROR_CODE_SUCCESS) {
+        // The timeout is counted in Bluetooth slots of 0.625 ms.
+        flush_ms_applied = ms;
+        printf("[HCI] Automatic flush timeout %u ms\n", ms);
+        return;
+    }
+    btstack_run_loop_set_timer_handler(ts, flush_timeout_apply);
+    btstack_run_loop_set_timer(ts, 50);
+    btstack_run_loop_add_timer(ts);
+}
+
+// Audio is useless once it is late. With bt_flush_ms it goes out as an
+// automatically-flushable L2CAP frame, which the controller drops after the
+// flush timeout instead of retrying it forever while newer audio queues up
+// behind it. l2cap_send() always marks frames non-flushable, so the ACL packet
+// is built here. One audio report fits one ACL packet, so it never fragments.
+static uint8_t __not_in_flash_func(send_flushable)(const uint8_t *data, const uint16_t len) {
+    if (!hci_can_send_acl_packet_now(acl_handle)) return BTSTACK_ACL_BUFFERS_FULL;
+    hci_reserve_packet_buffer();
+    uint8_t *acl = hci_get_outgoing_packet_buffer();
+    little_endian_store_16(acl, 0, acl_handle | (0x02 << 12)); // PB 10: first flushable fragment
+    little_endian_store_16(acl, 2, len + 4);
+    little_endian_store_16(acl, 4, len);
+    little_endian_store_16(acl, 6, hid_interrupt_remote_cid);
+    memcpy(acl + 8, data, len);
+    return hci_send_acl_packet_buffer(len + 8);
+}
+
+void bt_fill_telemetry(Telemetry &t) {
+    uint8_t link = 0;
+    if (hid_interrupt_cid != 0) link |= TELEMETRY_LINK_CONNECTED;
+    if (acl_handle != HCI_CON_HANDLE_INVALID && gap_get_role(acl_handle) == HCI_ROLE_MASTER) {
+        link |= TELEMETRY_LINK_CENTRAL;
+    }
+    if (link_sniff) link |= TELEMETRY_LINK_SNIFF;
+    t.link = link;
+    t.tx_state_drops = tx.state.drops;
+    t.tx_audio_drops = tx.audio.drops;
 }
 
 static void __not_in_flash_func(l2cap_packet_handler)(uint8_t packet_type, uint16_t channel, uint8_t *packet,
@@ -824,22 +900,21 @@ static void __not_in_flash_func(l2cap_packet_handler)(uint8_t packet_type, uint1
                 bt_disconnect();
             }
         } else if (channel == hid_control_cid) {
-            if (packet[0] == 0xA3) {
+            if (size >= 2 && packet[0] == 0xA3) {
                 const uint8_t report_id = packet[1];
-                feature_data[report_id].assign(packet + 2, packet + size);
-                feature_rx_epoch[report_id]++;
+                feature_cache.put(report_id, packet + 2, size - 2);
 #if ENABLE_VERBOSE
                 printf("[L2CAP] Stored Feature Report 0x%02X, len=%u\n", report_id, size - 2);
                 printf("[L2CAP] HID Control data len=%u\n", size);
                 printf_hexdump(packet, size);
 #endif
                 if (report_id == 0x20) {
-                    if (packet[23] == 0x44) {
+                    if (size > 23 && packet[23] == 0x44) {
                         printf("Connected DSE Controller\n");
                         is_dse = true;
 
                         if (get_config().controller_mode == 0) {
-                            feature_data[0x20].assign(report20,report20 + sizeof(report20));
+                            feature_cache.put(0x20, report20, sizeof(report20));
                         }
                     } else {
                         printf("Connected DS5 Controller\n");
@@ -884,6 +959,10 @@ static void __not_in_flash_func(l2cap_packet_handler)(uint8_t packet_type, uint1
                 } else if (psm == PSM_HID_INTERRUPT) {
                     printf("[L2CAP] HID Interrupt opened cid=0x%04X\n", local_cid);
                     hid_interrupt_cid = local_cid;
+                    hid_interrupt_remote_cid = l2cap_event_channel_opened_get_remote_cid(packet);
+                    tx.clear(); // nothing queued for an earlier link may reach this one
+                    btstack_run_loop_remove_timer(&flush_timer);
+                    flush_timeout_apply(&flush_timer);
                     gpio_on_connect();
                     // Successful pair removes this specific MAC from the persistent
                     // blacklist (treated as user-explicit re-pair in PS+Share mode).
@@ -972,17 +1051,25 @@ static void __not_in_flash_func(l2cap_packet_handler)(uint8_t packet_type, uint1
         }
 
         case L2CAP_EVENT_CAN_SEND_NOW: {
-            // printf("[L2CAP] L2CAP_EVENT_CAN_SEND_NOW\n");
-
-            send_element send_packet{};
-            if (queue_try_remove(&send_fifo, &send_packet)) {
-                const uint8_t status = l2cap_send(hid_interrupt_cid, send_packet.data, send_packet.len);
+            uint16_t len = 0;
+            bool audio = false;
+            // Send what the controller takes now and ask for the event again
+            // for the rest.
+            while (const uint8_t *next = tx.front(len, audio)) {
+                if (!l2cap_can_send_packet_now(hid_interrupt_cid)) {
+                    l2cap_request_can_send_now_event(hid_interrupt_cid);
+                    break;
+                }
+                const uint8_t status = audio && flush_ms_applied != 0
+                                           ? send_flushable(next, len)
+                                           : l2cap_send(hid_interrupt_cid, next, len);
+                // A send that fails here would only fail again, so the packet is given up.
+                tx.pop(audio);
                 if (status != 0) {
                     printf("[L2CAP] L2CAP Send Error, Status: 0x%02X\n", status);
+                } else if (audio) {
+                    telemetry_audio_tx++;
                 }
-            }
-            if (!queue_is_empty(&send_fifo)) {
-                l2cap_request_can_send_now_event(hid_interrupt_cid);
             }
             break;
         }
@@ -1009,67 +1096,58 @@ static bool control_send_wait(const uint8_t *data, uint16_t len, uint16_t timeou
     return false;
 }
 
-void __not_in_flash_func(bt_write)(const uint8_t *data, const uint16_t len) {
+void __not_in_flash_func(bt_write)(const uint8_t *data, const uint16_t len, const bool audio) {
     if (hid_interrupt_cid == 0) return;
-    static send_element packet{};
-    packet.len = len + 1;
-    packet.data[0] = 0xA2;
-    memcpy(packet.data + 1, data, len);
-    fill_output_report_checksum(packet.data + 1, len);
-
-    if (!queue_try_add(&send_fifo, &packet)) {
-        printf("[L2CAP bt_write] Error: Failed to add packet to send FIFO\n");
+    uint8_t *packet = audio ? tx.audio.push(len + 1) : tx.state.push(len + 1);
+    if (packet == nullptr) {
+        printf("[L2CAP bt_write] Error: %u-byte report does not fit the send queue\n", len);
         return;
     }
-    if (queue_get_level(&send_fifo) == 1) {
-        l2cap_request_can_send_now_event(hid_interrupt_cid);
-    }
+    packet[0] = 0xA2;
+    memcpy(packet + 1, data, len);
+    fill_output_report_checksum(packet + 1, len);
+    l2cap_request_can_send_now_event(hid_interrupt_cid);
 }
 
-vector<uint8_t> get_feature_data(uint8_t reportId, uint16_t len) {
-    (void) len;
+// Asks the controller for a feature report; the answer lands in feature_cache.
+static void request_feature(uint8_t reportId) {
+    const uint8_t get_feature[] = {0x43, reportId};
+    if (!control_send_wait(get_feature, sizeof(get_feature), 100)) {
+        printf("[L2CAP] Request Get Feature Report 0x%02X failed\n", reportId);
+    }
+#if ENABLE_VERBOSE
+    printf("[L2CAP] Requesting Get Feature Report 0x%02X\n", reportId);
+#endif
+}
+
+uint16_t get_feature_data(uint8_t reportId, uint8_t *out, uint16_t max) {
     // Fire-and-forget refresh for reports that change on the controller side;
     // callers that need a synchronous answer use get_feature_data_live().
-    auto ret = vector<uint8_t>{};
-    const bool has_cached_report = feature_data.contains(reportId);
-    if (has_cached_report) {
-        ret = feature_data[reportId];
+    const bool has_cached_report = feature_cache.has(reportId);
+    const uint16_t n = feature_cache.get(reportId, out, max);
+    if (hid_control_cid != 0 &&
+        (!has_cached_report ||
+         // DSE: Set Profile Save?
+         reportId == 0x63 ||
+         reportId == 0x65 ||
+         reportId == 0x64)) {
+        request_feature(reportId);
     }
-    if (!has_cached_report ||
-        // DSE: Set Profile Save?
-        reportId == 0x63 ||
-        reportId == 0x65 ||
-        reportId == 0x64) {
-        if (hid_control_cid != 0) {
-            uint8_t get_feature[] = {0x43, reportId};
-            if (!control_send_wait(get_feature, sizeof(get_feature), 100)) {
-                printf("[L2CAP] Request Get Feature Report 0x%02X failed\n", reportId);
-            }
-#if ENABLE_VERBOSE
-            printf("[L2CAP] Requesting Get Feature Report 0x%02X\n", reportId);
-#endif
-        }
-    }
-    return ret;
+    return n;
 }
 
-vector<uint8_t> get_feature_data_live(uint8_t reportId, uint16_t timeout_ms) {
-    auto cached = vector<uint8_t>{};
-    auto it = feature_data.find(reportId);
-    if (it != feature_data.end()) {
-        cached = it->second;
-    }
-
+uint16_t get_feature_data_live(uint8_t reportId, uint8_t *out, uint16_t max, uint16_t timeout_ms) {
     if (hid_control_cid == 0) {
-        return cached;
+        return feature_cache.get(reportId, out, max);
     }
 
     // Ask the controller for the report, then drive the BT stack until the
     // matching 0xA3 response shows up. This is the rendezvous that turns the
     // asynchronous BT reply into the synchronous USB control-transfer answer:
     // TinyUSB is still waiting in tud_hid_get_report_cb() while we pump.
-    const absolute_time_t deadline = make_timeout_time_ms(timeout_ms);
-    uint8_t get_feature[] = {0x43, reportId};
+    const absolute_time_t start = get_absolute_time();
+    const absolute_time_t deadline = delayed_by_ms(start, timeout_ms);
+    const uint8_t get_feature[] = {0x43, reportId};
     bool sent = false;
     uint32_t epoch = 0;
 
@@ -1078,7 +1156,7 @@ vector<uint8_t> get_feature_data_live(uint8_t reportId, uint16_t timeout_ms) {
             if (l2cap_can_send_packet_now(hid_control_cid) &&
                 l2cap_send(hid_control_cid, get_feature, sizeof(get_feature)) == 0) {
                 sent = true;
-                epoch = feature_rx_epoch[reportId];
+                epoch = feature_cache.epoch(reportId);
 #if ENABLE_VERBOSE
                 printf("[L2CAP] Get Feature Report 0x%02X (live)\n", reportId);
 #endif
@@ -1087,14 +1165,22 @@ vector<uint8_t> get_feature_data_live(uint8_t reportId, uint16_t timeout_ms) {
 
         cyw43_arch_poll();
 
-        if (sent && feature_rx_epoch[reportId] != epoch) {
+        if (sent && feature_cache.epoch(reportId) != epoch) {
             break;
         }
-        tight_loop_contents();
+        // The main loop is held here for up to timeout_ms while USB audio
+        // keeps arriving (TinyUSB fills its FIFO from the interrupt), so it
+        // is serviced here. Only once the request is out: until then queued
+        // audio would keep taking the free send slot from it.
+        if (sent) audio_loop();
     }
 
-    it = feature_data.find(reportId);
-    return it != feature_data.end() ? it->second : cached;
+    const int64_t waited_ms = absolute_time_diff_us(start, get_absolute_time()) / 1000;
+    if (waited_ms > telemetry.feature_wait_max_ms) {
+        telemetry.feature_wait_max_ms = static_cast<uint16_t>(waited_ms);
+    }
+    // After a timeout this is the last cached body, if there is one.
+    return feature_cache.get(reportId, out, max);
 }
 
 void set_feature_data(uint8_t reportId, uint8_t *data, uint16_t len) {
@@ -1121,11 +1207,10 @@ void set_feature_data(uint8_t reportId, uint8_t *data, uint16_t len) {
 }
 
 void init_feature() {
-    feature_data.clear();
-    get_feature_data(0x09, 20);
-    get_feature_data(0x20, 64);
-    get_feature_data(0x22, 64);
-    get_feature_data(0x05, 41);
+    feature_cache.clear();
+    for (const uint8_t id : {0x09, 0x20, 0x22, 0x05}) {
+        request_feature(id);
+    }
 }
 
 void update_state(const SetStateData &state) {

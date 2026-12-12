@@ -26,6 +26,7 @@
 #include "config.h"
 #include "elastic.h"
 #include "pico/time.h"
+#include "telemetry.h"
 
 #define INPUT_CHANNELS    4
 #define OUTPUT_CHANNELS   2
@@ -51,6 +52,7 @@ extern uint8_t reportSeqCounter;
 extern uint8_t packetCounter;
 static bool plug_headset = false;
 static bool mic_active = false; // host has opened the mic IN interface (alt != 0)
+static bool speaker_idle = false; // speaker_idle_gate: the speaker channels have been silent for a second
 alignas(8) static uint32_t audio_core1_stack[7000];
 queue_t audio_fifo; // raw pcm data
 queue_t mic_fifo;
@@ -92,6 +94,10 @@ void set_mic_active(bool active) {
 
 bool audio_mic_active() {
     return mic_active;
+}
+
+bool audio_speaker_idle() {
+    return speaker_idle;
 }
 
 void update_mic_status() {
@@ -148,7 +154,7 @@ static void __not_in_flash_func(audio_send_single)(const uint8_t *haptics, const
         memcpy(pkt + 79, speaker, SPEAKER_OPUS_SIZE);
     }
 #endif
-    bt_write(pkt, sizeof(pkt));
+    bt_write(pkt, sizeof(pkt), true);
 }
 
 // Double-packet audio report: two haptics frames and two Opus speaker frames in
@@ -190,7 +196,7 @@ static void __not_in_flash_func(audio_send_double)(const uint8_t *haptics, const
         memcpy(pkt + 142, speaker, 2 * SPEAKER_OPUS_SIZE);
     }
 #endif
-    bt_write(pkt, sizeof(pkt));
+    bt_write(pkt, sizeof(pkt), true);
 }
 
 static void __not_in_flash_func(audio_send_haptics_only)(const uint8_t *haptics, const bool double_frame) {
@@ -217,12 +223,12 @@ static void __not_in_flash_func(audio_send_haptics_only)(const uint8_t *haptics,
     pkt[8] = 0x12 | (double_frame ? 1 : 0) << 6 | 1 << 7;
     pkt[9] = SAMPLE_SIZE;
     memcpy(pkt + 10, haptics, SAMPLE_SIZE * (double_frame ? 2 : 1));
-    bt_write(pkt, sizeof(pkt));
+    bt_write(pkt, sizeof(pkt), true);
 }
 
 void __not_in_flash_func(audio_bt_task)() {
     const Config_body &cfg = get_config();
-    const bool speaker_enabled = cfg.speaker_select != 3;
+    const bool speaker_enabled = cfg.speaker_select != 3 && !speaker_idle;
     // packet_mode: 0 = 双包（0x39，一包两帧），1 = 单包（0x36，一包一帧）。
     // 扬声器禁用时同样遵守单双包模式，只是报文换成 0x32 纯 haptics 报文。
     const uint8_t frames = cfg.packet_mode == 1 ? 1 : 2;
@@ -269,10 +275,9 @@ void __not_in_flash_func(audio_bt_task)() {
     }
 }
 
-void __not_in_flash_func(audio_loop)() {
+static void __not_in_flash_func(audio_loop_once)() {
     const Config_body &cfg = get_config();
     const bool mic_enabled = mic_active && cfg.mic_select != 3;
-    const bool speaker_enabled = cfg.speaker_select != 3;
 
     // Mic: one 1 ms slice per millisecond of the dongle clock, which the
     // controller's mic follows. Refilling the IN FIFO whenever it has room
@@ -336,6 +341,25 @@ void __not_in_flash_func(audio_loop)() {
         return;
     }
 
+    // speaker_idle_gate: a game that only plays haptics still streams silence
+    // on the speaker pair. Encoding and sending it makes every audio report
+    // four times larger for nothing, so after a second of silence the reports
+    // carry haptics only, until the first sample that is not silent.
+    static uint32_t quiet_frames = 0;
+    bool quiet = true;
+    for (int i = 0; i < frames && quiet; i++) {
+        const int16_t l = raw[i * INPUT_CHANNELS];
+        const int16_t r = raw[i * INPUT_CHANNELS + 1];
+        quiet = l >= -2 && l <= 2 && r >= -2 && r <= 2;
+    }
+    if (!quiet) {
+        quiet_frames = 0;
+    } else if (quiet_frames < 48000) {
+        quiet_frames += frames;
+    }
+    speaker_idle = cfg.speaker_idle_gate && quiet_frames >= 48000;
+    const bool speaker_enabled = cfg.speaker_select != 3 && !speaker_idle;
+
     static float audio_buf[512 * 2];
     static uint audio_buf_pos = 0;
     WDL_ResampleSample *in_buf;
@@ -347,6 +371,10 @@ void __not_in_flash_func(audio_loop)() {
     if (!speaker_enabled) {
         audio_buf_pos = 0;
         while (queue_try_remove(&audio_fifo, NULL)) {
+        }
+        // Encoded frames left over would play first when the speaker returns
+        // and keep it that far behind the haptics.
+        while (queue_try_remove(&audio_spk_fifo, NULL)) {
         }
     }
 #endif
@@ -360,6 +388,7 @@ void __not_in_flash_func(audio_loop)() {
                 memcpy(element.data, audio_buf, 512 * 2 * 4);
                 if (queue_is_full(&audio_fifo)) {
                     queue_try_remove(&audio_fifo, NULL);
+                    telemetry.speaker_drops++;
                 }
                 if (!queue_try_add(&audio_fifo, &element)) {
                     printf("[Audio] Warning: audio_fifo add failed\n");
@@ -371,6 +400,10 @@ void __not_in_flash_func(audio_loop)() {
 
         in_buf[i * 2] = raw[i * INPUT_CHANNELS + 2]  / 32768.0f;
         in_buf[i * 2 + 1] = raw[i * INPUT_CHANNELS + 3]  / 32768.0f;
+        if (cfg.haptics_symmetric) {
+            // The mean cannot clip; haptics_gain makes up for the lower level.
+            in_buf[i * 2] = in_buf[i * 2 + 1] = (in_buf[i * 2] + in_buf[i * 2 + 1]) * 0.5f;
+        }
     }
 
     // 3. 48kHz -> 3kHz 重采样
@@ -394,12 +427,23 @@ void __not_in_flash_func(audio_loop)() {
         memcpy(element.data, haptic_buf,SAMPLE_SIZE);
         if (queue_is_full(&haptics_fifo)) {
             queue_try_remove(&haptics_fifo, NULL);
+            telemetry.haptic_drops++;
         }
         if (!queue_try_add(&haptics_fifo, &element)) {
             printf("[Audio] Warning: haptics_fifo add failed\n");
         }
         haptic_buf_pos = 0;
     }
+}
+
+void __not_in_flash_func(audio_loop)() {
+    // With USB serial, a printf in here can run tud_task(), and a feature-report
+    // read handled there calls audio_loop() again (get_feature_data_live()).
+    static bool running = false;
+    if (running) return;
+    running = true;
+    audio_loop_once();
+    running = false;
 }
 
 void audio_init() {

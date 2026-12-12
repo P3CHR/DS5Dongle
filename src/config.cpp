@@ -182,6 +182,14 @@ void config_valid() {
         body->touchpad_mouse_accel = TOUCHPAD_MOUSE_ACCEL_DEFAULT;
         printf("[Config] touchpad_mouse_accel is invalid\n");
     }
+    // Experimental options: anything out of range means off. That includes the
+    // 0xFF these bytes hold in a config saved by firmware without them.
+    for (uint8_t *flag : {&body->bt_central, &body->speaker_idle_gate, &body->haptics_symmetric}) {
+        if (*flag > 1) *flag = 0;
+    }
+    if (body->bt_flush_ms != 0 && (body->bt_flush_ms < 10 || body->bt_flush_ms > 100)) {
+        body->bt_flush_ms = 0;
+    }
     button_remap_valid();
     shortcut_valid();
 }

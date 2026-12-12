@@ -6,7 +6,6 @@
 #define DS5_BRIDGE_BT_H
 
 #include <cstdint>
-#include <vector>
 
 enum CHANNEL_TYPE {
     INTERRUPT,
@@ -16,6 +15,7 @@ enum CHANNEL_TYPE {
 typedef void (*bt_data_callback_t)(CHANNEL_TYPE channel, uint8_t *data, uint16_t len);
 
 struct SetStateData;
+struct Telemetry;
 
 extern const uint8_t state_init_data[66];
 
@@ -27,16 +27,22 @@ bool bt_disconnect();
 bool bt_is_connected();
 void bt_set_scan_idle();
 void bt_set_scan_active();
-void bt_write(const uint8_t *data, uint16_t len);
+// Queues an output report for the HID interrupt channel. Audio reports wait in
+// their own lane behind state reports (tx_queue.h).
+void bt_write(const uint8_t *data, uint16_t len, bool audio = false);
 void bt_get_signal_strength(int8_t *rssi);
-std::vector<uint8_t> get_feature_data(uint8_t reportId, uint16_t len);
+void bt_fill_telemetry(Telemetry &t);
+// Copies up to max bytes of the cached feature report (without the report id)
+// into out and returns how many; 0 when the report is not cached yet.
+uint16_t get_feature_data(uint8_t reportId, uint8_t *out, uint16_t max);
 
 // Issue a GET_REPORT (0x43 <id>) over the HID control channel and pump the BT
 // stack until the matching 0xA3 response arrives, or until timeout_ms expires.
-// Returns the cached/just-received report body (without the report id byte).
+// Copies the cached/just-received report body (without the report id byte)
+// into out, like get_feature_data().
 // Must be called from the main context (e.g. the USB GET_REPORT callback): it
 // drives cyw43_arch_poll() itself and never calls tud_task().
-std::vector<uint8_t> get_feature_data_live(uint8_t reportId, uint16_t timeout_ms);
+uint16_t get_feature_data_live(uint8_t reportId, uint8_t *out, uint16_t max, uint16_t timeout_ms);
 
 void init_feature();
 void set_feature_data(uint8_t reportId, uint8_t* data,uint16_t len);

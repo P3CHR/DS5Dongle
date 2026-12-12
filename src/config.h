@@ -47,9 +47,15 @@ struct __attribute__((packed)) Config_body {
     uint8_t touchpad_mouse_scroll_invert; // bool: 0 natural scrolling (default), 1 traditional
     uint8_t touchpad_mouse_tap_disable; // bool: 0 tap to click (default), 1 click only
     uint8_t touchpad_mouse_accel; // [0,10] pointer acceleration, 0 off, 3 default
+    // Experimental, all off by default. See "Fork changes" in README.md.
+    uint8_t bt_central; // bool: 1 take the Bluetooth central role when the controller reconnects
+    uint8_t bt_flush_ms; // 0 off, [10,100] ms: the radio drops audio it could not deliver in time
+    uint8_t speaker_idle_gate; // bool: 1 send haptics-only reports while the speaker channels are silent
+    uint8_t haptics_symmetric; // bool: 1 play rumble and haptics equally on both sides
 };
 
 static_assert(sizeof(Config_body) + 1 <= 63); // 0xF6 funcid + body
+static_assert(sizeof(Config_body) == 35); // tools/config_tool.py FIELDS and tests/test_core.py
 
 struct __attribute__((packed)) Config {
     uint32_t magic;

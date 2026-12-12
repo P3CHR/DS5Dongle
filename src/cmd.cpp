@@ -18,6 +18,7 @@
 #include "pico/time.h"
 #include "audio.h"
 #include "usb.h"
+#include "telemetry.h"
 
 extern bool spk_active;
 
@@ -67,7 +68,8 @@ uint16_t pico_cmd_get(uint8_t report_id, uint8_t *buffer, uint16_t reqlen) {
             if (audio_mic_active() && get_config().mic_select != 3) flags |= 0x01;
             if (spk_active && get_config().speaker_select != 3) flags |= 0x02;
             buffer[1] = flags;
-            return 2;
+            // bytes 2..: runtime counters (telemetry.h)
+            return 2 + telemetry_read(buffer + 2, reqlen - 2);
         }
 #if ENABLE_VERBOSE
         printf("[HID] 0xf9 RSSI=%d raw=0x%02X\n", rssi, buffer[0]);

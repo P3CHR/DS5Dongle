@@ -132,6 +132,7 @@ add_executable(ds5-bridge
         src/config.cpp
         src/status_gpio.cpp
         src/cmd.cpp
+        src/telemetry.cpp
         src/ram_mem.c
         src/fake_ds5.h
         src/button_remap.cpp

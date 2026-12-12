@@ -104,6 +104,41 @@ the host can cache its requested value. Ignoring UAC changes cannot prevent a ga
 Windows per-application mixer from attenuating audio samples before they reach
 the dongle.
 
+## Fork changes
+
+This fork changes how reports reach the controller and adds a way to measure
+the result. **None of it has been run on real hardware yet**: it builds and the
+host tests pass, nothing more. Treat the options below as experiments, and use
+`stats` to judge them.
+
+Always on:
+
+- **Send queue with two lanes.** State reports (rumble, triggers, LEDs, volume)
+  and audio reports no longer share one queue. State goes first, a full lane
+  drops its oldest entry instead of the newest, and audio still gets a turn
+  after three state reports in a row.
+- **Feature-report cache without heap**, with length checks on what the
+  controller sends.
+- The Bluetooth link key is no longer printed to the serial log.
+- The DualSense Edge product ID is accepted when a controller is identified
+  over SDP.
+
+Measuring: `python tools/config_tool.py stats` (add `--watch` to repeat) prints
+the Bluetooth role, sniff state, input and audio report rates, the longest
+main-loop pass, and how many reports each stage dropped.
+
+Options, all `0` (off) by default. Set them with `tools/config_tool.py set`;
+the web config does not know them and may turn them off when it saves. They
+sit after the last upstream setting, so check them again after moving between
+this fork and upstream firmware.
+
+| Option | Effect |
+| --- | --- |
+| `bt_central=1` | The dongle takes the Bluetooth central role when the controller reconnects with the PS button, as it already has right after pairing. Reboot the dongle after changing. |
+| `bt_flush_ms=10..100` | The radio gives up on an audio report it could not deliver in that many milliseconds, instead of retrying while newer audio waits. State reports are never dropped this way. Reconnect the controller after changing. If input, rumble or audio stops while it is on, turn it off: it relies on the radio counting dropped reports as sent, which is unverified on this chip. |
+| `speaker_idle_gate=1` | After one second of silence on the speaker channels, reports carry haptics only (142 instead of 547 bytes) until sound returns. |
+| `haptics_symmetric=1` | Rumble and haptics play equally on both sides, for games that drive the two sides like DualShock motors. Audio haptics are averaged, so raise `haptics_gain` if they feel weaker. |
+
 ## Community Fork
 
 ### Audio Auto Haptics fork [loteran/DS5Dongle](https://github.com/loteran/DS5Dongle)
